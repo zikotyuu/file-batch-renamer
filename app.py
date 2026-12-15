@@ -469,7 +469,6 @@ class SearchTab(ttk.Frame):
                 it, token, cands, err = self.res_q.get_nowait()
                 self.done += 1
                 if token == it["token"]:
-                    it["mark"] = ""
                     if err:
                         it["status"], it["err"] = "失敗", err
                     elif not cands:
@@ -527,7 +526,6 @@ class SearchTab(ttk.Frame):
         it = self.app.items[i]
         t = self.title_var.get().strip()
         it["title"] = t
-        it["mark"] = ""
         if it["status"] in ("確認済", "未検索", "候補なし", "失敗", "変更予定") and t:
             it["status"] = "要確認"
         self.app.refresh_row(i)
@@ -567,7 +565,7 @@ class BracketTab(ttk.Frame):
         self.tidy_var = tk.BooleanVar(value=True)
         self._build()
         for v in list(self.vars.values()) + [self.only_var, self.tidy_var]:
-            v.trace_add("write", self.update_preview)
+            v.trace_add("write", self.on_options_changed)
 
     def _build(self):
         p = {"padx": 6, "pady": 3}
@@ -590,14 +588,10 @@ class BracketTab(ttk.Frame):
         ttk.Button(btns, text="選択行に適用", command=lambda: self.apply(self.app.sel_indices())).pack(side="left", padx=6)
         ttk.Button(btns, text="変更予定を取り消す(全件)", command=self.cancel).pack(side="left")
 
-        pv = ttk.LabelFrame(self, text="プレビュー(選択行) 赤い取り消し線 = 削除される部分")
-        pv.pack(fill="x", **p)
-        self.preview = tk.Text(pv, height=4, wrap="char", font="TkDefaultFont", state="disabled",
-                               relief="flat", background="#f7f7f7")
-        self.preview.pack(fill="x", padx=4, pady=3)
-        self.preview.tag_configure("del", background="#ffc9c9", foreground="#a00000", overstrike=True)
-        self.preview.tag_configure("res", foreground="#0a6b2d")
-        self.preview.tag_configure("lab", foreground="#555555")
+        ttk.Label(self, foreground="#555", justify="left", text=(
+            f"※ 上の一覧「現在のファイル名」列で、{MARK_L} {MARK_R} に囲まれた部分が削除されます(設定を変えると即反映)\n"
+            "※ 「適用」で「新しいタイトル」に結果が入り、「一括リネーム実行」で実際に名前が変わります")
+        ).pack(anchor="w", **p)
 
     def _pairs(self):
         return [(o, c) for lab, o, c in BRACKET_TYPES if self.vars[lab].get()]
@@ -609,29 +603,26 @@ class BracketTab(ttk.Frame):
             return it["title"], False
         return os.path.splitext(it["name"])[0], True
 
-    def update_preview(self, *_):
-        t = self.preview
-        t.config(state="normal")
-        t.delete("1.0", "end")
-        i = self.app.sel_index()
-        if i is None:
-            t.insert("end", "(一覧で行を選ぶと、ここに削除結果のプレビューが出ます)", "lab")
-        else:
-            base, _ = self._base(self.app.items[i])
-            pairs = self._pairs()
-            spans = bracket_spans(base, pairs, split_words(self.only_var.get())) if pairs else []
-            t.insert("end", "現在: ", "lab")
-            pos = 0
-            for s, e in spans:
-                t.insert("end", base[pos:s])
-                t.insert("end", base[s:e], "del")
-                pos = e
-            t.insert("end", base[pos:])
-            t.insert("end", "\n結果: ", "lab")
-            t.insert("end", apply_spans(base, spans, self.tidy_var.get()) if spans else "(変更なし)", "res")
-        t.config(state="disabled")
+    def on_options_changed(self, *_):
+        """設定変更を一覧の表示(削除マーカー)に即反映"""
+        try:
+            if self.app.nb.index("current") == 1:
+                self.app.refresh_all()
+        except (tk.TclError, AttributeError):
+            pass
 
-    on_select = update_preview
+    def marked_name(self, it):
+        """現在のファイル名のうち、削除される部分を « » で囲んだ文字列"""
+        name = it["name"]
+        pairs = self._pairs()
+        if it["status"] in ("除外", "完了", "検索中") or not pairs:
+            return name
+        base, is_orig = self._base(it)
+        if not is_orig:  # 検索で決めたタイトルが対象の行は、ファイル名にはマーカーを付けない
+            return name
+        stem, ext = os.path.splitext(name)
+        spans = bracket_spans(stem, pairs, split_words(self.only_var.get()))
+        return (mark_string(stem, spans) + ext) if spans else name
 
     def apply(self, indices):
         pairs = self._pairs()
@@ -645,27 +636,24 @@ class BracketTab(ttk.Frame):
             it = self.app.items[i]
             if it["status"] in ("除外", "完了", "検索中"):
                 continue
-            base, is_orig = self._base(it)
+            base, _ = self._base(it)
             spans = bracket_spans(base, pairs, only)
             new = apply_spans(base, spans, tidy) if spans else base
             if not spans or new == base:
                 if it["status"] == "変更予定":  # 以前の適用結果をリセット
-                    it["title"], it["status"], it["mark"] = "", "未検索", ""
+                    it["title"], it["status"] = "", "未検索"
                     self.app.refresh_row(i)
                 continue
             if not sanitize(new):
                 skipped += 1
                 continue
             it["title"] = new
-            # 現在のファイル名側に、削除される部分のマーカーを付けて表示する
-            it["mark"] = (mark_string(base, spans) + os.path.splitext(it["name"])[1]) if is_orig else ""
             if it["status"] not in ("要確認", "確認済"):
                 it["status"] = "変更予定"
             self.app.refresh_row(i)
             changed += 1
-        self.update_preview()
         if changed or skipped:
-            msg = f"括弧削除: {changed}件に適用しました(「{MARK_L} {MARK_R}」で囲まれた部分が削除されます)"
+            msg = f"括弧削除: {changed}件に適用しました(「新しいタイトル」列が変更後の名前です)"
             if skipped:
                 msg += f" / 全部が括弧で空になる {skipped}件はスキップ"
             self.app.status(msg, "ok")
@@ -676,10 +664,9 @@ class BracketTab(ttk.Frame):
         n = 0
         for i, it in enumerate(self.app.items):
             if it["status"] == "変更予定":
-                it["title"], it["status"], it["mark"] = "", "未検索", ""
+                it["title"], it["status"] = "", "未検索"
                 self.app.refresh_row(i)
                 n += 1
-        self.update_preview()
         self.app.status(f"{n}件の変更予定を取り消しました", "ok")
 
 
@@ -702,6 +689,8 @@ class App(_Base):
                 pass
         self.zoom = 100
         self._fit_pending = False
+        self._sash_user = False  # 境界線を手で動かしたか
+        self._auto_sash = None
 
         self.items = []
         self.root_folder = ""
@@ -719,6 +708,7 @@ class App(_Base):
         self.minsize(min(int(760 * self.sc), w), min(int(520 * self.sc), h))
         z = load_settings().get("zoom", 100)
         self.set_zoom(z if isinstance(z, int) and 50 <= z <= 500 else 100, save=False)
+        self.after(250, self._reset_sash)
         if DND_FILES:
             self._register_drop(self)
 
@@ -772,16 +762,20 @@ class App(_Base):
         ttk.Button(rowb, text="元に戻す", command=self.undo).pack(side="right", padx=6)
         ttk.Button(rowb, text="全て確認済みにする", command=self.confirm_all).pack(side="right")
 
-        self.nb = ttk.Notebook(self)
-        self.nb.pack(side="bottom", fill="x", **pad)
+        # 上(一覧)と下(タブ)の境界線をドラッグして、大きさの比率を自由に変えられる
+        self.paned = ttk.PanedWindow(self, orient="vertical")
+        self.paned.pack(side="top", fill="both", expand=True, **pad)
+        mid = ttk.Frame(self.paned)
+        self.nb = ttk.Notebook(self.paned)
+        self.paned.add(mid, weight=3)
+        self.paned.add(self.nb, weight=1)
+        self.paned.bind("<ButtonRelease-1>", self._on_sash_release)
         self.search_tab = SearchTab(self.nb, self)
         self.bracket_tab = BracketTab(self.nb, self)
         self.nb.add(self.search_tab, text=" ネット検索 ")
         self.nb.add(self.bracket_tab, text=" 括弧削除 ")
         self.nb.bind("<<NotebookTabChanged>>", lambda e: self._on_tab())
 
-        mid = ttk.Frame(self)
-        mid.pack(side="top", fill="both", expand=True, **pad)
         self.tree = ttk.Treeview(mid, columns=self.COLS, show="headings", selectmode="extended", height=6)
         for c in self.COLS:
             self.tree.heading(c, text=self.COL_TEXT[c])
@@ -820,6 +814,7 @@ class App(_Base):
         h = min(max(self.winfo_height(), self.winfo_reqheight()), self.winfo_screenheight() - 80)
         self.geometry(f"{w}x{h}")
         self._schedule_fit()
+        self.after(80, self._reset_sash)
         if save:
             save_settings({"zoom": self.zoom})
             self.status(f"文字サイズを {self.zoom}% にしました", "info")
@@ -831,6 +826,26 @@ class App(_Base):
         if vals[nxt] != self.zoom:
             self.set_zoom(vals[nxt])
         return "break"
+
+    # ------------------------------------------------------------ 上下の境界線
+    def _reset_sash(self):
+        """タブ部分が丁度見える位置に境界線を置く(手で動かした後は触らない)"""
+        if self._sash_user:
+            return
+        self.update_idletasks()
+        pos = max(int(110 * self.sc), self.paned.winfo_height() - self.nb.winfo_reqheight() - 8)
+        try:
+            self.paned.sashpos(0, pos)
+            self._auto_sash = self.paned.sashpos(0)
+        except tk.TclError:
+            pass
+
+    def _on_sash_release(self, _e=None):
+        try:
+            if self._auto_sash is not None and abs(self.paned.sashpos(0) - self._auto_sash) > 2:
+                self._sash_user = True
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------ 状態表示
     def status(self, msg, kind="ok"):
@@ -846,17 +861,26 @@ class App(_Base):
         self.prog_lbl.config(text=f"検索中... {done}/{total}" if done < total else f"検索完了 ({total}件)")
 
     # ------------------------------------------------------------ 一覧操作API
+    def _on_bracket(self):
+        try:
+            return self.nb.index("current") == 1
+        except (tk.TclError, AttributeError):
+            return False
+
     def _on_tab(self):
         if not hasattr(self, "tree"):
             return
-        on_bracket = self.nb.index("current") == 1
-        self.tree.configure(displaycolumns=("status", "orig", "title") if on_bracket else self.COLS)
+        # 括弧削除タブでは「検索キーワード」列を隠し、現在のファイル名に削除マーカーを表示する
+        self.tree.configure(displaycolumns=("status", "orig", "title") if self._on_bracket() else self.COLS)
+        self.refresh_all()
         self.on_select()
-        self._schedule_fit()
+
+    def refresh_all(self):
+        for i in range(len(self.items)):
+            self.refresh_row(i)
 
     def on_select(self):
         self.search_tab.on_select()
-        self.bracket_tab.on_select()
 
     def index_of(self, it):
         for i, x in enumerate(self.items):
@@ -878,7 +902,8 @@ class App(_Base):
         self.tree.see(iid)
 
     def _cell_texts(self, it):
-        return (it["status"], it.get("mark") or it["name"], it["query"], it["title"])
+        name = self.bracket_tab.marked_name(it) if self._on_bracket() else it["name"]
+        return (it["status"], name, it["query"], it["title"])
 
     def refresh_row(self, i):
         it = self.items[i]
@@ -978,7 +1003,7 @@ class App(_Base):
             stem = os.path.splitext(os.path.basename(p))[0]
             hint = make_hint(stem)
             self.items.append({
-                "path": p, "name": os.path.basename(p), "hint": hint, "mark": "",
+                "path": p, "name": os.path.basename(p), "hint": hint,
                 "query": hint, "custom": False, "raw": [], "cands": [], "title": "",
                 "status": "未検索", "err": "", "token": 0,
             })
@@ -1054,7 +1079,7 @@ class App(_Base):
                 continue
             new = os.path.join(d, base + ext)
             if os.path.normcase(new) == os.path.normcase(old):
-                it["status"], it["mark"] = "完了", ""
+                it["status"] = "完了"
                 continue
             n, cand = 2, new
             while os.path.exists(cand):
@@ -1066,7 +1091,7 @@ class App(_Base):
                 errors.append(f"{fn}: {e}")
                 continue
             log.append((it, old, cand))
-            it["path"], it["name"], it["status"], it["mark"] = cand, os.path.basename(cand), "完了", ""
+            it["path"], it["name"], it["status"] = cand, os.path.basename(cand), "完了"
 
         self.last_log = log
         for i in range(len(self.items)):
@@ -1106,7 +1131,7 @@ class App(_Base):
             try:
                 if os.path.exists(new) and not os.path.exists(old):
                     os.rename(new, old)
-                    it["path"], it["name"], it["status"], it["mark"] = old, os.path.basename(old), "確認済", ""
+                    it["path"], it["name"], it["status"] = old, os.path.basename(old), "確認済"
                     ok += 1
                 else:
                     ng.append(os.path.basename(new))
