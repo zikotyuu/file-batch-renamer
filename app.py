@@ -41,7 +41,6 @@ VIDEO_EXTS = {
 NUM_WORKERS = 3
 MAX_NAME_LEN = 200
 RENAME_TARGET_STATUS = ("確認済", "要確認", "変更予定")
-MARK_L, MARK_R = "«", "»"  # 削除される部分のマーカー
 
 ZOOM_VALUES = [80, 100, 125, 150, 175, 200, 250, 300, 400]
 FONT_NAMES = ["TkDefaultFont", "TkTextFont", "TkFixedFont", "TkMenuFont", "TkHeadingFont",
@@ -200,17 +199,6 @@ def apply_spans(text: str, spans, tidy=True) -> str:
     if tidy:
         t = re.sub(r"\s+", " ", t).strip(" 　-_.")
     return t
-
-
-def mark_string(text: str, spans) -> str:
-    """削除される範囲を « » で囲んだ文字列を返す"""
-    out, pos = [], 0
-    for s, e in spans:
-        out.append(text[pos:s])
-        out.append(MARK_L + text[s:e] + MARK_R)
-        pos = e
-    out.append(text[pos:])
-    return "".join(out)
 
 
 # ---- ネット検索
@@ -589,7 +577,7 @@ class BracketTab(ttk.Frame):
         ttk.Button(btns, text="変更予定を取り消す(全件)", command=self.cancel).pack(side="left")
 
         ttk.Label(self, foreground="#555", justify="left", text=(
-            f"※ 上の一覧「現在のファイル名」列で、{MARK_L} {MARK_R} に囲まれた部分が削除されます(設定を変えると即反映)\n"
+            "※ 上の一覧「現在のファイル名」列で、赤くマークされた部分が削除されます(設定を変えると即反映)\n"
             "※ 「適用」で「新しいタイトル」に結果が入り、「一括リネーム実行」で実際に名前が変わります")
         ).pack(anchor="w", **p)
 
@@ -611,18 +599,26 @@ class BracketTab(ttk.Frame):
         except (tk.TclError, AttributeError):
             pass
 
-    def marked_name(self, it):
-        """現在のファイル名のうち、削除される部分を « » で囲んだ文字列"""
-        name = it["name"]
+    def segments(self, it):
+        """現在のファイル名を [(文字列, 削除されるか), ...] に分割。削除部分が無ければNone"""
         pairs = self._pairs()
         if it["status"] in ("除外", "完了", "検索中") or not pairs:
-            return name
-        base, is_orig = self._base(it)
-        if not is_orig:  # 検索で決めたタイトルが対象の行は、ファイル名にはマーカーを付けない
-            return name
-        stem, ext = os.path.splitext(name)
+            return None
+        _, is_orig = self._base(it)
+        if not is_orig:  # 検索で決めたタイトルが対象の行は、ファイル名には色を付けない
+            return None
+        stem, ext = os.path.splitext(it["name"])
         spans = bracket_spans(stem, pairs, split_words(self.only_var.get()))
-        return (mark_string(stem, spans) + ext) if spans else name
+        if not spans:
+            return None
+        out, pos = [], 0
+        for st, en in spans:
+            if st > pos:
+                out.append((stem[pos:st], False))
+            out.append((stem[st:en], True))
+            pos = en
+        out.append((stem[pos:] + ext, False))
+        return out
 
     def apply(self, indices):
         pairs = self._pairs()
@@ -689,6 +685,8 @@ class App(_Base):
                 pass
         self.zoom = 100
         self._fit_pending = False
+        self._ov = {}  # 赤マーカー用の重ね描きウィジェット
+        self._ov_pending = False
         self._sash_user = False  # 境界線を手で動かしたか
         self._auto_sash = None
 
@@ -730,7 +728,7 @@ class App(_Base):
         ttk.Button(top, text="読み込み", command=self.load).grid(row=0, column=4)
         ttk.Button(top, text="一覧クリア", command=self.clear_list).grid(row=0, column=5, padx=(6, 0))
         ttk.Label(top, foreground="#0a5", text=(
-            "※ フォルダ・ファイルをこの画面にドラッグ＆ドロップして追加できます" if DND_FILES
+            "※ フォルダ・ファイルをドラッグ＆ドロップで追加 ／ 青いバーをドラッグすると一覧とタブの高さを調整" if DND_FILES
             else "※ ドラッグ＆ドロップ機能(tkinterdnd2)が未導入のため「参照」を使ってください")
         ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 0))
         zf = ttk.Frame(top)
@@ -763,12 +761,15 @@ class App(_Base):
         ttk.Button(rowb, text="全て確認済みにする", command=self.confirm_all).pack(side="right")
 
         # 上(一覧)と下(タブ)の境界線をドラッグして、大きさの比率を自由に変えられる
-        self.paned = ttk.PanedWindow(self, orient="vertical")
+        self.sash_w = max(10, int(11 * self.sc))
+        self.paned = tk.PanedWindow(
+            self, orient="vertical", sashwidth=self.sash_w, sashrelief="raised", sashcursor="sb_v_double_arrow",
+            showhandle=True, handlesize=max(10, int(11 * self.sc)), bd=0, bg="#2f6fd6", opaqueresize=True)
         self.paned.pack(side="top", fill="both", expand=True, **pad)
         mid = ttk.Frame(self.paned)
         self.nb = ttk.Notebook(self.paned)
-        self.paned.add(mid, weight=3)
-        self.paned.add(self.nb, weight=1)
+        self.paned.add(mid, stretch="always", minsize=int(90 * self.sc))
+        self.paned.add(self.nb, stretch="never", minsize=int(50 * self.sc))
         self.paned.bind("<ButtonRelease-1>", self._on_sash_release)
         self.search_tab = SearchTab(self.nb, self)
         self.bracket_tab = BracketTab(self.nb, self)
@@ -782,7 +783,11 @@ class App(_Base):
             self.tree.column(c, width=self.COL_MIN[c], anchor="w", stretch=(c == "title"))
         vsb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
         hsb = ttk.Scrollbar(mid, orient="horizontal", command=self.tree.xview)
-        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.tree.configure(
+            yscrollcommand=lambda a, b: (vsb.set(a, b), self._sched_overlay()),
+            xscrollcommand=lambda a, b: (hsb.set(a, b), self._sched_overlay()))
+        for seq in ("<Configure>", "<B1-Motion>", "<ButtonRelease-1>"):  # 列幅変更・リサイズ時に位置を更新
+            self.tree.bind(seq, self._sched_overlay, add="+")
         self.tree.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
         hsb.grid(row=1, column=0, sticky="ew")
@@ -793,7 +798,7 @@ class App(_Base):
         self.tree.tag_configure("ng", background="#fbe0e0")
         self.tree.tag_configure("skip", foreground="#999999")
         self.tree.tag_configure("done", background="#d6e8fb")
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self.on_select())
+        self.tree.bind("<<TreeviewSelect>>", lambda e: (self.on_select(), self._sched_overlay()))
 
     # ------------------------------------------------------------ 文字サイズ
     def set_zoom(self, z, save=True):
@@ -833,16 +838,16 @@ class App(_Base):
         if self._sash_user:
             return
         self.update_idletasks()
-        pos = max(int(110 * self.sc), self.paned.winfo_height() - self.nb.winfo_reqheight() - 8)
+        pos = max(int(110 * self.sc), self.paned.winfo_height() - self.nb.winfo_reqheight() - self.sash_w - 8)
         try:
-            self.paned.sashpos(0, pos)
-            self._auto_sash = self.paned.sashpos(0)
+            self.paned.sash_place(0, 0, pos)
+            self._auto_sash = self.paned.sash_coord(0)[1]
         except tk.TclError:
             pass
 
     def _on_sash_release(self, _e=None):
         try:
-            if self._auto_sash is not None and abs(self.paned.sashpos(0) - self._auto_sash) > 2:
+            if self._auto_sash is not None and abs(self.paned.sash_coord(0)[1] - self._auto_sash) > 2:
                 self._sash_user = True
         except tk.TclError:
             pass
@@ -875,6 +880,89 @@ class App(_Base):
         self.refresh_all()
         self.on_select()
 
+    # ------------------------------------------------------------ 赤マーカー(削除される文字)
+    ROW_BG = {"確認済": "#dff5df", "変更予定": "#fff3c4", "失敗": "#fbe0e0",
+              "候補なし": "#fbe0e0", "完了": "#d6e8fb"}
+
+    def _sched_overlay(self, *_):
+        if not self._ov_pending:
+            self._ov_pending = True
+            self.after_idle(self._update_overlays)
+
+    def _clear_overlays(self):
+        for t in self._ov.values():
+            t.destroy()
+        self._ov = {}
+
+    def _make_overlay(self, iid):
+        t = tk.Text(self.tree, height=1, wrap="none", bd=0, highlightthickness=0,
+                    padx=int(5 * self.sc), pady=0, cursor="arrow", font="TkDefaultFont",
+                    takefocus=0, exportselection=False, insertwidth=0)
+        t.tag_configure("del", background="#e53935", foreground="#ffffff")  # 赤いマーカー
+        for seq in ("<Button-1>", "<ButtonRelease-1>", "<B1-Motion>"):  # クリックは一覧に転送
+            t.bind(seq, lambda e, s=seq, i=iid: self._forward(i, e, s))
+        t.bind("<MouseWheel>", lambda e: (self.tree.yview_scroll(-1 if e.delta > 0 else 1, "units"), "break")[1])
+        if DND_FILES:
+            self._register_drop(t)
+        self._ov[iid] = t
+        return t
+
+    def _forward(self, iid, e, seq):
+        bb = self.tree.bbox(iid, "orig")
+        if bb:
+            self.tree.event_generate(seq, x=bb[0] + e.x, y=bb[1] + e.y, state=e.state)
+        return "break"
+
+    def _update_overlays(self):
+        """括弧削除タブ表示中、現在のファイル名の削除される部分に赤いマーカーを重ねて表示する"""
+        self._ov_pending = False
+        if not self._on_bracket() or not self.items:
+            for t in self._ov.values():
+                t.place_forget()
+            return
+        lh = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+        step, y, vis = max(4, lh // 2), 2, []
+        height = self.tree.winfo_height()
+        while y < height:  # 画面に見えている行を集める
+            iid = self.tree.identify_row(y)
+            if iid and (not vis or vis[-1] != iid):
+                vis.append(iid)
+            y += step
+        selected = set(self.tree.selection())
+        shown = set()
+        for iid in vis:
+            i = int(iid)
+            if i >= len(self.items):
+                continue
+            it = self.items[i]
+            segs = self.bracket_tab.segments(it)
+            bb = self.tree.bbox(iid, "orig") if segs else ""
+            if not segs or not bb:
+                continue
+            x, yy, w, h = bb
+            if iid in selected:
+                bg, fg = "#0078d7", "#ffffff"
+            else:
+                bg = self.ROW_BG.get(it["status"], "#ffffff")
+                fg = "#999999" if it["status"] == "除外" else "#000000"
+            t = self._ov.get(iid) or self._make_overlay(iid)
+            sig = (segs, bg, fg, self.zoom, h)
+            if getattr(t, "_sig", None) != sig:
+                t._sig = sig
+                t.config(state="normal", bg=bg, fg=fg, pady=max(0, (h - lh) // 2 - 1))
+                t.delete("1.0", "end")
+                for text, deleted in segs:
+                    t.insert("end", text, "del" if deleted else ())
+                t.config(state="disabled")
+            t.place(x=x, y=yy, width=w, height=h)
+            shown.add(iid)
+        for iid in list(self._ov):
+            if iid not in shown:
+                self._ov[iid].place_forget()
+        if len(self._ov) > 300:  # 増えすぎたら見えていないものを破棄
+            for iid in [k for k in self._ov if k not in shown]:
+                self._ov.pop(iid).destroy()
+
     def refresh_all(self):
         for i in range(len(self.items)):
             self.refresh_row(i)
@@ -902,7 +990,7 @@ class App(_Base):
         self.tree.see(iid)
 
     def _cell_texts(self, it):
-        name = self.bracket_tab.marked_name(it) if self._on_bracket() else it["name"]
+        name = it["name"]
         return (it["status"], name, it["query"], it["title"])
 
     def refresh_row(self, i):
@@ -911,8 +999,10 @@ class App(_Base):
                "除外": "skip", "完了": "done"}.get(it["status"])
         self.tree.item(str(i), values=self._cell_texts(it), tags=(tag,) if tag else ())
         self._schedule_fit()
+        self._sched_overlay()
 
     def rebuild_tree(self):
+        self._clear_overlays()
         self.tree.delete(*self.tree.get_children())
         for i in range(len(self.items)):
             self.tree.insert("", "end", iid=str(i), values=("", "", "", ""))
@@ -939,6 +1029,7 @@ class App(_Base):
                 w = max(w, f.measure(self._cell_texts(it)[k]) + pad)
             w = max(int(self.COL_MIN[c] * z), min(w, cap))
             self.tree.column(c, width=w, minwidth=int(60 * z), stretch=(c == "title"))
+        self._sched_overlay()
 
     # ------------------------------------------------------------ 読み込み
     def browse(self):
