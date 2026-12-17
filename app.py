@@ -278,8 +278,14 @@ class SearchTab(ttk.Frame):
         self.site_var = tk.StringVar()
         self.ngtitle_var = tk.StringVar(value="一覧 ランキング まとめ 通販 比較")
         self.strip_code_var = tk.BooleanVar(value=True)
+        self.query_var = tk.StringVar()
+        self.title_var = tk.StringVar()
+        self.full_var = tk.StringVar()
+        self.msg_var = tk.StringVar()
         self._build()
         self.strip_code_var.trace_add("write", self.reapply)
+        self.title_var.trace_add("write", lambda *a: self.full_var.set(
+            ("全文: " + self.title_var.get()) if self.title_var.get() else ""))
         for _ in range(NUM_WORKERS):
             threading.Thread(target=self._worker, daemon=True).start()
         self.after(150, self._poll)
@@ -298,10 +304,6 @@ class SearchTab(ttk.Frame):
                         ).pack(side="left", padx=12)
         self.more_btn = ttk.Button(r0, text="▶ 検索設定", command=self.toggle_more)
         self.more_btn.pack(side="right")
-        ttk.Label(self, foreground="#555", text=(
-            "※ 一覧の行を右クリック: 候補から選ぶ / タイトルを入力 / キーワードを変えて再検索 / 確認OK / 除外"
-        )).pack(anchor="w", **p)
-
         # 検索設定(使用頻度が低いので普段は隠す)
         self.more = ttk.Frame(self)
         r1 = ttk.Frame(self.more)
@@ -321,10 +323,51 @@ class SearchTab(ttk.Frame):
         opt.columnconfigure(1, weight=1)
         opt.columnconfigure(3, weight=1)
 
+        self.det = det = ttk.LabelFrame(self, text="選択中のファイルを確認")
+        det.pack(fill="x", **p)
+        self.name_lbl = ttk.Label(det, text="(未選択)", foreground="#444", justify="left")
+        self.name_lbl.grid(row=0, column=0, columnspan=3, sticky="w", padx=6)
+        ttk.Label(det, text="検索キーワード:").grid(row=1, column=0, sticky="w", padx=6)
+        q = ttk.Entry(det, textvariable=self.query_var)
+        q.grid(row=1, column=1, sticky="ew", padx=4)
+        q.bind("<Return>", lambda e: self.research())
+        ttk.Button(det, text="再検索", command=self.research).grid(row=1, column=2, padx=6, pady=1)
+
+        ttk.Label(det, text="タイトル候補:").grid(row=2, column=0, sticky="nw", padx=6)
+        lbf = ttk.Frame(det)
+        lbf.grid(row=2, column=1, sticky="nsew", padx=4, pady=1)
+        self.lb = tk.Listbox(lbf, height=5, exportselection=False)
+        vsb = ttk.Scrollbar(lbf, orient="vertical", command=self.lb.yview)
+        hsb = ttk.Scrollbar(lbf, orient="horizontal", command=self.lb.xview)  # 長いタイトルは横スクロール
+        self.lb.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.lb.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        lbf.columnconfigure(0, weight=1)
+        lbf.rowconfigure(0, weight=1)
+        self.lb.bind("<<ListboxSelect>>", self._on_cand)
+        btns = ttk.Frame(det)
+        btns.grid(row=2, column=2, sticky="n", padx=6)
+        ttk.Button(btns, text="確認OK → 次へ", command=self.confirm_next).pack(fill="x", pady=1)
+        ttk.Button(btns, text="除外 / 除外解除", command=self.toggle_skip).pack(fill="x", pady=1)
+
+        ttk.Label(det, text="採用タイトル:").grid(row=3, column=0, sticky="w", padx=6)
+        te = ttk.Entry(det, textvariable=self.title_var)
+        te.grid(row=3, column=1, sticky="ew", padx=4, pady=1)
+        te.bind("<Return>", lambda e: self.apply_title())
+        ttk.Button(det, text="このタイトルで反映", command=self.apply_title).grid(row=3, column=2, padx=6)
+        self.full_lbl = ttk.Label(det, textvariable=self.full_var, foreground="#0b3d91", justify="left")
+        self.full_lbl.grid(row=4, column=0, columnspan=3, sticky="w", padx=6)
+        ttk.Label(det, textvariable=self.msg_var, foreground="#b00020", justify="left").grid(
+            row=5, column=0, columnspan=3, sticky="w", padx=6)
+        det.columnconfigure(1, weight=1)
+        det.bind("<Configure>", lambda e: (self.full_lbl.config(wraplength=max(200, e.width - 30)),
+                                           self.name_lbl.config(wraplength=max(200, e.width - 30))))
+
     def toggle_more(self):
         self._more_shown = not self._more_shown
         if self._more_shown:
-            self.more.pack(fill="x", padx=6, pady=3)
+            self.more.pack(fill="x", padx=6, pady=3, before=self.det)
             self.more_btn.config(text="▼ 検索設定")
         else:
             self.more.pack_forget()
@@ -379,6 +422,20 @@ class SearchTab(ttk.Frame):
         self.app.set_progress(self.done, self.total)
         self.app.status(f"{n}件の検索を開始しました" if n else "検索対象がありません", "info" if n else "err")
 
+    def research(self):
+        i = self.app.sel_index()
+        q = self.query_var.get().strip()
+        if i is None or not q:
+            return
+        it = self.app.items[i]
+        if it["status"] in ("完了", "除外"):
+            return
+        it["custom"] = True
+        self._enqueue(it, q)
+        self.app.refresh_row(i)
+        self.app.set_progress(self.done, self.total)
+        self.app.status("再検索中...", "info")
+
     def derive(self, it):
         """生の候補から、設定(コード自動削除)を反映した表示用候補を作る"""
         cands = list(it["raw"])
@@ -407,6 +464,7 @@ class SearchTab(ttk.Frame):
                     it["title"] = it["cands"][0]
                 self.app.refresh_row(i)
                 n += 1
+        self.on_select()
         if n:
             self.app.status(f"{n}件の候補を作り直しました", "ok")
 
@@ -427,6 +485,8 @@ class SearchTab(ttk.Frame):
                     i = self.app.index_of(it)
                     if i is not None:
                         self.app.refresh_row(i)
+                        if self.app.sel_index() == i:
+                            self.fill_panel(i)
         except queue.Empty:
             pass
         self.app.set_progress(self.done, self.total)
@@ -440,47 +500,61 @@ class SearchTab(ttk.Frame):
                             f" / 失敗 {bad}件", "err" if bad else "ok")
         self.after(150, self._poll)
 
-    # ------------------------------------------------------------ 行ごとの操作(右クリックメニューから)
-    def choose(self, i, text):
+    # ------------------------------------------------------------ 確認操作
+    def on_select(self, _=None):
+        i = self.app.sel_index()
+        if i is not None:
+            self.fill_panel(i)
+
+    def fill_panel(self, i):
         it = self.app.items[i]
-        text = (text or "").strip()
-        if not text or it["status"] in ("完了", "検索中"):
+        self.name_lbl.config(text=it["name"])
+        self.query_var.set(it["query"])
+        self.title_var.set(it["title"])
+        self.lb.delete(0, "end")
+        for c in it["cands"]:
+            self.lb.insert("end", c)
+        self.msg_var.set(("検索エラー: " + it["err"]) if it["status"] == "失敗" else
+                         ("候補が見つかりませんでした。キーワードを変えて再検索するか、直接入力してください。"
+                          if it["status"] == "候補なし" else ""))
+
+    def _on_cand(self, _=None):
+        sel = self.lb.curselection()
+        if sel:
+            self.title_var.set(self.lb.get(sel[0]))
+            self.apply_title()
+
+    def apply_title(self):
+        i = self.app.sel_index()
+        if i is None:
             return
-        it["title"] = text
-        if it["status"] in ("確認済", "未検索", "候補なし", "失敗", "変更予定"):
+        it = self.app.items[i]
+        t = self.title_var.get().strip()
+        it["title"] = t
+        if it["status"] in ("確認済", "未検索", "候補なし", "失敗", "変更予定") and t:
             it["status"] = "要確認"
         self.app.refresh_row(i)
-        self.app.status("タイトルを変更しました", "info")
 
-    def input_title(self, i):
-        it = self.app.items[i]
-        t = self.app.ask_text("採用するタイトルを入力(拡張子なし)", it["title"] or it["hint"])
-        if t is not None:
-            self.choose(i, t)
-
-    def input_research(self, i):
-        it = self.app.items[i]
-        if it["status"] in ("完了", "除外"):
+    def confirm_next(self):
+        i = self.app.sel_index()
+        if i is None:
             return
-        q = self.app.ask_text("検索キーワードを入力して再検索", it["query"])
-        if q is None or not q.strip():
-            return
-        it["custom"] = True
-        self._enqueue(it, q.strip())
-        self.app.refresh_row(i)
-        self.app.set_progress(self.done, self.total)
-        self.app.status("再検索中...", "info")
-
-    def confirm(self, i):
+        self.apply_title()
         it = self.app.items[i]
         if not it["title"].strip():
             self.app.status("タイトルが空です。候補を選ぶか入力してください", "err")
             return
         it["status"] = "確認済"
         self.app.refresh_row(i)
-        self.app.status("確認済みにしました", "ok")
+        if i + 1 < len(self.app.items):
+            self.app.select_index(i + 1)
+        else:
+            self.app.status("最後の行まで確認しました", "ok")
 
-    def toggle_skip(self, i):
+    def toggle_skip(self):
+        i = self.app.sel_index()
+        if i is None:
+            return
         it = self.app.items[i]
         it["status"] = "除外" if it["status"] != "除外" else ("要確認" if it["title"] else "未検索")
         self.app.refresh_row(i)
@@ -797,7 +871,6 @@ class App(_Base):
         self.tree.tag_configure("skip", foreground="#999999")
         self.tree.tag_configure("done", background="#d6e8fb")
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.on_select())
-        self.tree.bind("<Button-3>", self._on_right_click)
 
     # ------------------------------------------------------------ 文字サイズ
     def set_zoom(self, z, save=True):
@@ -930,7 +1003,6 @@ class App(_Base):
         t.bind("<Button-1>", lambda e, i=iid: self._ov_press(i, e))
         t.bind("<B1-Motion>", lambda e, i=iid: self._ov_motion(i, e))
         t.bind("<ButtonRelease-1>", lambda e, i=iid: self._ov_release(i, e))
-        t.bind("<Button-3>", lambda e, i=iid: (self._popup(i, e.x_root, e.y_root), "break")[1])
         t.bind("<MouseWheel>", lambda e: (self.tree.yview_scroll(-1 if e.delta > 0 else 1, "units"), "break")[1])
         if DND_FILES:
             self._register_drop(t)
@@ -1044,72 +1116,12 @@ class App(_Base):
             for iid in [k for k in self._ov if k not in shown]:
                 self._ov.pop(iid).destroy()
 
-    # ------------------------------------------------------------ 右クリックメニュー(候補選択・再検索など)
-    def _on_right_click(self, e):
-        iid = self.tree.identify_row(e.y)
-        if iid:
-            self._popup(iid, e.x_root, e.y_root)
-
-    def _popup(self, iid, xr, yr):
-        i = int(iid)
-        if iid not in self.tree.selection():
-            self.tree.selection_set(iid)
-        it = self.items[i]
-        st = self.search_tab
-        m = tk.Menu(self, tearoff=0)
-        if it["cands"]:
-            sub = tk.Menu(m, tearoff=0)
-            for c in it["cands"][:20]:
-                sub.add_command(label=c, command=lambda c=c: st.choose(i, c))
-            m.add_cascade(label="候補から選ぶ", menu=sub)
-        else:
-            m.add_command(label="候補から選ぶ(候補なし)", state="disabled")
-        m.add_command(label="タイトルを入力...", command=lambda: st.input_title(i))
-        m.add_command(label="キーワードを変えて再検索...", command=lambda: st.input_research(i))
-        m.add_separator()
-        m.add_command(label="確認OK", command=lambda: st.confirm(i))
-        m.add_command(label="除外 / 除外解除", command=lambda: st.toggle_skip(i))
-        try:
-            m.tk_popup(xr, yr)
-        finally:
-            m.grab_release()
-
-    def ask_text(self, prompt, initial=""):
-        """1行入力ダイアログ(文字サイズ設定が反映される)。キャンセルならNone"""
-        dlg = tk.Toplevel(self)
-        dlg.title(APP_TITLE)
-        dlg.transient(self)
-        ttk.Label(dlg, text=prompt).pack(anchor="w", padx=10, pady=(10, 2))
-        var = tk.StringVar(value=initial)
-        ent = ttk.Entry(dlg, textvariable=var, width=70)
-        ent.pack(fill="x", padx=10, pady=4)
-        res = {"v": None}
-
-        def ok(_e=None):
-            res["v"] = var.get()
-            dlg.destroy()
-
-        def cancel(_e=None):
-            dlg.destroy()
-        bf = ttk.Frame(dlg)
-        bf.pack(pady=(4, 10))
-        ttk.Button(bf, text="OK", command=ok).pack(side="left", padx=6)
-        ttk.Button(bf, text="キャンセル", command=cancel).pack(side="left", padx=6)
-        ent.bind("<Return>", ok)
-        dlg.bind("<Escape>", cancel)
-        dlg.update_idletasks()
-        dlg.geometry(f"+{self.winfo_rootx() + 80}+{self.winfo_rooty() + 80}")
-        ent.focus_set()
-        ent.select_range(0, "end")
-        dlg.grab_set()
-        self.wait_window(dlg)
-        return res["v"]
-
     def refresh_all(self):
         for i in range(len(self.items)):
             self.refresh_row(i)
 
     def on_select(self):
+        self.search_tab.on_select()
         self._sched_overlay()
 
     def index_of(self, it):
@@ -1149,6 +1161,7 @@ class App(_Base):
         for i in range(len(self.items)):
             self.tree.insert("", "end", iid=str(i), values=("", "", "", ""))
             self.refresh_row(i)
+        self.search_tab.msg_var.set("")
         self.on_select()
 
     def _schedule_fit(self):
